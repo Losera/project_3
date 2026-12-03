@@ -1,3 +1,5 @@
+#include <sys/types.h>
+#include <stdio.h>
 #include "parser.h"
 
 void printcmd(struct cmd *cmd)
@@ -25,7 +27,7 @@ void printcmd(struct cmd *cmd)
                 goto printcmd_exit;
             }
 
-            MSG("COMMAND: %s", ecmd->argv[0]);
+            /*MSG("COMMAND: %s", ecmd->argv[0]);
             for (i = 1; i < MAXARGS; i++)
             {            
                 if (ecmd->argv[i] != NULL)
@@ -33,8 +35,25 @@ void printcmd(struct cmd *cmd)
                     MSG(", arg-%d: %s", i, ecmd->argv[i]);
                 }
             }
-            MSG("\n");
-
+            MSG("\n");*/
+            
+            pid_t pid = fork();
+            if (pid < 0) {
+              fprintf(stderr, "Error: fork failed\n");
+            } else if (pid == 0) {
+              execvp(ecmd->argv[0], ecmd->argv);
+              fprintf(stderr, "Error: command execution failed\n");
+              exit(1);
+            } else {
+              int status;
+              pid_t result = waitpid(pid, &status, 0);
+              if ((result > 0) && WIFEXITED(status)) {
+                if (WEXITSTATUS(status) > 0) {
+                  printf("Non-zero exit code (%d) detected\n", WEXITSTATUS(status));
+                }
+              }
+            }
+            
             break;
 
         case REDIR:
