@@ -86,14 +86,73 @@ void printcmd(struct cmd *cmd)
             
             break;
 
-        case PIPE:
-            pcmd = (struct pipecmd*)cmd;
+        case PIPE: {
+            int pipefd[2];
+            
+            if (pipe(pipefd) == -1) {
+              perror("pipe");
+              break;
+            }
 
-            printcmd(pcmd->left);
-            MSG("... output of the above command will be redrecited to serve as the input of the following command ...\n");            
-            printcmd(pcmd->right);
+            pid_t left_pid = fork();
 
-            break;
+            if (left_pid == -1) {
+              perror("fork");
+              close(pipefd[0]);
+              close(pipefd[1]);
+              break;
+            }
+
+            if (left_pid == 0) {
+              if (dup2(pipefd[1], STDOUT_FILENO) == -1){
+                  perror("dup2");
+                  _exit(1);
+              }
+              
+              close(pipefd[0]);
+              close(pipefd[1]);
+
+              _exit(0);
+            }
+
+            pid_t right_pid = fork();
+
+            if(right_pid == -1){
+              perror("fork");
+              close(pipefd[0]);
+              close(pipefd[1]);
+
+              waitpid(left_pid, NULL, 0);
+              break;
+            }
+
+            if (right_pid == 0) {
+              if (dup2(pipefd[0], STDOUT_FILENO) == -1){
+                perror("dup2");
+                _exit(1);
+               }
+            
+              close(pipefd[0]);
+              close(pipefd[1]);
+            
+              _exit(0);
+            }
+          
+          close(pipefd[0]);
+          close(pipefd[1]);
+
+          if (waitpid(left_pid, NULL, 0) == -1){
+            perror("waitpid");
+          }
+          if (waitpid(right_pid, NULL, 0) == -1){
+            perror("waitpid");
+          }
+          
+          break;
+        }
+
+
+          
 
         case BACK:
             bcmd = (struct backcmd*)cmd;
