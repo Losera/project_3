@@ -2,6 +2,16 @@
 #include <sys/wait.h>
 #include <stdio.h>
 #include "parser.h"
+#include <errno.h>
+
+static void wait_for_child(pid_t pid){
+  while (waitpid(pid, NULL, 0) == -1) {
+    if (errno != EINTR){
+      perror("waitpid");
+      break;
+    }
+  }
+}
 
 void printcmd(struct cmd *cmd)
 {
@@ -86,14 +96,70 @@ void printcmd(struct cmd *cmd)
             
             break;
 
-        case PIPE:
-            pcmd = (struct pipecmd*)cmd;
+        case PIPE: {
+            pcmd = (struct pipecmd *) cmd;
+            int pipefd[2];
+            
+            if (pipe(pipefd) == -1) {
+              perror("pipe");
+              break;
+            }
 
-            printcmd(pcmd->left);
-            MSG("... output of the above command will be redrecited to serve as the input of the following command ...\n");            
-            printcmd(pcmd->right);
+            pid_t left_pid = fork();
 
-            break;
+            if (left_pid == -1) {
+              perror("fork");
+              close(pipefd[0]);
+              close(pipefd[1]);
+              break;
+            }
+
+            if (left_pid == 0) {
+              if (dup2(pipefd[1], STDOUT_FILENO) == -1){
+                  perror("dup2");
+                  _exit(1);
+              }
+              
+              close(pipefd[0]);
+              close(pipefd[1]);
+
+              printcmd(pcmd->left);
+              _exit(0);
+            }
+
+            pid_t right_pid = fork();
+
+            if(right_pid == -1){
+              perror("fork");
+              close(pipefd[0]);
+              close(pipefd[1]);
+              wait_for_child(left_pid);
+              break;
+            }
+
+            if (right_pid == 0) {
+              if (dup2(pipefd[0], STDIN_FILENO) == -1){
+                perror("dup2");
+                _exit(1);
+               }
+            
+              close(pipefd[0]);
+              close(pipefd[1]);
+           
+              printcmd(pcmd->right);
+              _exit(0);     
+            }
+          
+          close(pipefd[0]);
+          close(pipefd[1]);
+
+          wait_for_child(left_pid);
+          wait_for_child(right_pid);
+          break;
+        }
+
+
+          
 
         case BACK:
             bcmd = (struct backcmd*)cmd;
