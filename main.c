@@ -1,6 +1,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <stdio.h>
+#include <stdbool.h>
+#include <unistd.h>
+#include <signal.h>
 #include "parser.h"
 #include <errno.h>
 
@@ -13,7 +16,10 @@ static void wait_for_child(pid_t pid){
   }
 }
 
-void printcmd(struct cmd *cmd)
+volatile pid_t fg_pgid = -1;
+pid_t shell_pid = -1;
+
+void runcmd(struct cmd *cmd)
 {
     struct backcmd *bcmd = NULL;
     struct execcmd *ecmd = NULL;
@@ -29,48 +35,60 @@ void printcmd(struct cmd *cmd)
         return;
     }
     
-
+    bool top_level = (shell_pid == getpid());
+    
     switch(cmd->type){
-        case EXEC:
+        case EXEC: {
             ecmd = (struct execcmd*)cmd;
             if(ecmd->argv[0] == 0)
             {
-                goto printcmd_exit;
+                goto runcmd_exit;
             }
-
-            /*MSG("COMMAND: %s", ecmd->argv[0]);
-            for (i = 1; i < MAXARGS; i++)
-            {            
-                if (ecmd->argv[i] != NULL)
-                {
-                    MSG(", arg-%d: %s", i, ecmd->argv[i]);
-                }
-            }
-            MSG("\n");*/
             
             pid_t pid = fork();
             if (pid < 0) {
               fprintf(stderr, "Error: fork failed\n");
             } else if (pid == 0) {
+              if (top_level) {
+                setpgid(0, 0);
+                struct sigaction sa = {0};
+                sa.sa_handler = SIG_DFL;
+                sigemptyset(&sa.sa_mask);
+                sa.sa_flags = 0;
+                sigaction(SIGINT, &sa, NULL);
+              }
               execvp(ecmd->argv[0], ecmd->argv);
               fprintf(stderr, "Error: command execution failed\n");
-              exit(1);
+              _exit(1);
             } else {
+              if (top_level) {
+                setpgid(pid, pid);
+                fg_pgid = pid;
+              }
               int status;
-              pid_t result = waitpid(pid, &status, 0);
+              pid_t result;
+              while ((result = waitpid(pid, &status, 0)) == -1) {
+                if (errno != EINTR) {
+                  perror("waitpid");
+                  break;
+                }
+              }
+              if (top_level) {
+                fg_pgid = -1;
+              }
               if ((result > 0) && WIFEXITED(status)) {
                 if (WEXITSTATUS(status) > 0) {
-                  printf("Non-zero exit code (%d) detected\n", WEXITSTATUS(status));
+                  fprintf(stderr, "Non-zero exit code (%d) detected\n", WEXITSTATUS(status));
                 }
               }
             }
             
             break;
-
+        }
         case REDIR:
             rcmd = (struct redircmd*)cmd;
 
-            printcmd(rcmd->cmd);
+            runcmd(rcmd->cmd);
 
             if (0 == rcmd->fd_to_close)
             {
@@ -90,9 +108,9 @@ void printcmd(struct cmd *cmd)
         case LIST:
             lcmd = (struct listcmd*)cmd;
 
-            printcmd(lcmd->left);
+            runcmd(lcmd->left);
             MSG("\n\n");
-            printcmd(lcmd->right);
+            runcmd(lcmd->right);
             
             break;
 
@@ -122,9 +140,23 @@ void printcmd(struct cmd *cmd)
               
               close(pipefd[0]);
               close(pipefd[1]);
-
-              printcmd(pcmd->left);
+              
+              if (top_level) {
+                setpgid(0, 0);
+                struct sigaction sa = {0};
+                sa.sa_handler = SIG_DFL;
+                sigemptyset(&sa.sa_mask);
+                sa.sa_flags = 0;
+                sigaction(SIGINT, &sa, NULL);
+              }
+              
+              runcmd(pcmd->left);
               _exit(0);
+            } else if (left_pid > 0) {
+              if (top_level) {
+                setpgid(left_pid, left_pid);
+                fg_pgid = left_pid;
+              }
             }
 
             pid_t right_pid = fork();
@@ -134,6 +166,9 @@ void printcmd(struct cmd *cmd)
               close(pipefd[0]);
               close(pipefd[1]);
               wait_for_child(left_pid);
+              if (top_level) {
+                fg_pgid = -1;
+              }
               break;
             }
 
@@ -145,9 +180,22 @@ void printcmd(struct cmd *cmd)
             
               close(pipefd[0]);
               close(pipefd[1]);
+              
+              if (top_level) {
+                setpgid(0, left_pid);
+                struct sigaction sa = {0};
+                sa.sa_handler = SIG_DFL;
+                sigemptyset(&sa.sa_mask);
+                sa.sa_flags = 0;
+                sigaction(SIGINT, &sa, NULL);
+              }
            
-              printcmd(pcmd->right);
+              runcmd(pcmd->right);
               _exit(0);     
+            } else if (right_pid > 0) {
+              if (top_level) {
+                setpgid(right_pid, left_pid);
+              }
             }
           
           close(pipefd[0]);
@@ -155,6 +203,11 @@ void printcmd(struct cmd *cmd)
 
           wait_for_child(left_pid);
           wait_for_child(right_pid);
+          
+          if (top_level) {
+            fg_pgid = -1;
+          }
+          
           break;
         }
 
@@ -164,7 +217,7 @@ void printcmd(struct cmd *cmd)
         case BACK:
             bcmd = (struct backcmd*)cmd;
 
-            printcmd(bcmd->cmd);
+            runcmd(bcmd->cmd);
             MSG("... the above command will be executed in background. \n");    
 
             break;
@@ -175,25 +228,43 @@ void printcmd(struct cmd *cmd)
     
     }
     
-    printcmd_exit:
+    runcmd_exit:
 
     return;
 }
 
+void sgnlhdlr(int signum) {
+  int saved_errno = errno;
+  if (fg_pgid > 1) {
+    kill(-fg_pgid, SIGINT);
+  } else {
+    const char msg[] = "Ctrl-C catched. But currently there is no foreground process running.\n";
+    write(STDOUT_FILENO, msg, sizeof(msg)-1);
+  }
+  errno = saved_errno;
+}
 
 int main(void)
 {
+    shell_pid = getpid();
+    
     static char buf[1024];
     int fd;
 
     setbuf(stdout, NULL);
-
+    
+    struct sigaction sa = {0};
+    sa.sa_handler = sgnlhdlr;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &sa, NULL);
+    
     // Read and run input commands.
     while(getcmd(buf, sizeof(buf)) >= 0)
     {
         struct cmd * command;
         command = parsecmd(buf);
-        printcmd(command); // TODO: run the parsed command instead of printing it
+        runcmd(command); // TODO: run the parsed command instead of printing it
     }
 
     PANIC("getcmd error!\n");
