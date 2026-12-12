@@ -16,6 +16,18 @@ static void wait_for_child(pid_t pid){
   }
 }
 
+static void reap_bg_children(void) {
+  pid_t pid;
+  while ((pid = waitpid(-1, NULL, WNOHANG)) != 0) {
+    if (!(pid > 0) && (errno != EINTR)) {
+      if (errno != ECHILD) {
+        perror("waitpid");
+      }
+      break;
+    }
+  }
+}
+
 volatile pid_t fg_pgid = -1;
 pid_t shell_pid = -1;
 
@@ -47,7 +59,7 @@ void runcmd(struct cmd *cmd)
             
             pid_t pid = fork();
             if (pid < 0) {
-              fprintf(stderr, "Error: fork failed\n");
+              perror("fork");
             } else if (pid == 0) {
               if (top_level) {
                 setpgid(0, 0);
@@ -58,8 +70,8 @@ void runcmd(struct cmd *cmd)
                 sigaction(SIGINT, &sa, NULL);
               }
               execvp(ecmd->argv[0], ecmd->argv);
-              fprintf(stderr, "Error: command execution failed\n");
-              _exit(1);
+              perror("execvp");
+              _exit(0);
             } else {
               if (top_level) {
                 setpgid(pid, pid);
@@ -75,6 +87,7 @@ void runcmd(struct cmd *cmd)
               }
               if (top_level) {
                 fg_pgid = -1;
+                reap_bg_children();
               }
               if ((result > 0) && WIFEXITED(status)) {
                 if (WEXITSTATUS(status) > 0) {
@@ -109,7 +122,6 @@ void runcmd(struct cmd *cmd)
             lcmd = (struct listcmd*)cmd;
 
             runcmd(lcmd->left);
-            MSG("\n\n");
             runcmd(lcmd->right);
             
             break;
@@ -168,6 +180,7 @@ void runcmd(struct cmd *cmd)
               wait_for_child(left_pid);
               if (top_level) {
                 fg_pgid = -1;
+                reap_bg_children();
               }
               break;
             }
@@ -206,6 +219,7 @@ void runcmd(struct cmd *cmd)
           
           if (top_level) {
             fg_pgid = -1;
+            reap_bg_children();
           }
           
           break;
@@ -214,15 +228,26 @@ void runcmd(struct cmd *cmd)
 
           
 
-        case BACK:
+        case BACK: {
             bcmd = (struct backcmd*)cmd;
-
-            runcmd(bcmd->cmd);
-            MSG("... the above command will be executed in background. \n");    
-
+            
+            pid_t pid = fork();
+            if (pid < 0) {
+              perror("fork");
+            } else if (pid == 0) {
+              setpgid(0, 0);
+              struct sigaction sa = {0};
+              sa.sa_handler = SIG_IGN;
+              sigemptyset(&sa.sa_mask);
+              sa.sa_flags = 0;
+              sigaction(SIGINT, &sa, NULL);
+              runcmd(bcmd->cmd);
+              _exit(0);
+            } else {
+              setpgid(pid, pid);
+            }
             break;
-
-
+        }
         default:
             PANIC("");
     
@@ -233,7 +258,7 @@ void runcmd(struct cmd *cmd)
     return;
 }
 
-void sgnlhdlr(int signum) {
+static void sgnlhdlr(int signum) {
   int saved_errno = errno;
   if (fg_pgid > 1) {
     kill(-fg_pgid, SIGINT);
